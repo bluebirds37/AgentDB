@@ -12,6 +12,14 @@ A desktop multi-database management tool built with **Tauri 2 + React 19**, with
 
 Three regions on first launch: the left sidebar lists connections (expandable to databases and tables, with a search box on top), the header carries the four cross-database tools — sync, migration, export, backup — which stay disabled with an explanatory tooltip until their precondition is met, and the right panel is the AI agent (model switcher, conversation history, suggested prompts). The centre pane shows what to do next when nothing is selected.
 
+![Data grid with filter & sort](docs/images/03-filter-sort.png)
+
+*Filter without writing SQL: field, operator and value are all type-to-search dropdowns, conditions are parenthesised in the order you see, and clicking a header toggles ascending / descending.*
+
+![Structure page with AI enrichment](docs/images/04-ai-enrich.png)
+
+*On the structure page the model can fill in table / column comments and suggest indexes; results are previewed and only written after you tick them. The CREATE statement is one click away.*
+
 ## Documentation
 
 Topic guides live in [`docs/`](./docs/README.md) and are written in Chinese (this file is the English entry point):
@@ -50,6 +58,8 @@ Nothing is pre-configured: every connection is one you add yourself, and choosin
 - Databases, tables, columns, indexes and foreign keys; per-engine structure pages only expose operations the engine really supports (e.g. SQLite cannot `ALTER ADD FOREIGN KEY`, Elasticsearch cannot change an existing field type — the UI says so and offers the workable alternative). The structure page can also ask the model to draft table / column comments and index suggestions, with a preview where you tick exactly what gets applied, plus one-click copy of a table's CREATE statement.
 - Visual table designer, database designer (charset / collation / comment / PG extensions) and column editing with type pickers, index and foreign-key management.
 - Data grid with paging, a Navicat-style filter and sort builder (per-column operators with and / or chaining, click a header to cycle asc / desc), an optional second header row that shows each column comment (collapsed by default, ellipsised with a hover tooltip), insert / edit / delete, plus a per-table context menu for CSV/Excel import, clearing rows and dropping the table — every destructive action goes through a red danger confirmation and echoes the server's own message back.
+- ER canvas at database level (SQL engines): drag tables around, relationships follow real foreign keys with 1—n labels, edit columns / primary keys / nullability in place, and drag a line between two columns to create a foreign key. Changes are shown as a DDL preview before they run; the layout lives in `~/.agentdb/diagrams/` on your machine and never touches the database.
+- Views are listed under their own group: a view opens like a table (browse, filter, export), the view designer reads back the existing SELECT with a preview and saves as `CREATE OR REPLACE VIEW` (SQLite degrades to DROP + CREATE), dropping asks for a second confirmation, and a query in the SQL tab can be saved as a view in one click.
 
 ### Multiple entry points per engine
 

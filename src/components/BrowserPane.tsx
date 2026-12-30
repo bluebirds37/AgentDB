@@ -27,6 +27,8 @@ import {
   Database,
   Sparkles,
   Copy,
+  Eye,
+  Network,
 } from "lucide-react";
 import type {
   ColumnComment,
@@ -52,7 +54,26 @@ import { TableDesigner } from "./TableDesigner";
 import { DocumentEditor } from "./DocumentEditor";
 import { ContextMenu, type ContextMenuState, type ContextMenuItem } from "./ContextMenu";
 import { TransferDialog } from "./TransferDialog";
+import { ViewDesigner } from "./ViewDesigner";
+import { ErDiagram } from "./ErDiagram";
 import { FilterSelect, fsOptions, type FsOption } from "./FilterSelect";
+import {
+  REF_ACTIONS,
+  REF_ACTIONS_MYSQL,
+  REF_ACTIONS_PG,
+  addFkSql,
+  autoFkName,
+  autoIndexName,
+  columnAlterSqls,
+  createIndexSql,
+  dropFkSql,
+  dropIndexSql,
+  ident,
+  qualifiedTable,
+  type ColumnDraft,
+  type FkDraft,
+  type IndexDraft,
+} from "../services/ddl";
 
 type Tab = "data" | "schema" | "query";
 
@@ -396,147 +417,6 @@ const ENGINE_PRESETS: Record<string, { group: string; items: Preset[] }[]> = {
   ],
 };
 
-type ColumnDraft = {
-  name: string;
-  data_type: string;
-  nullable: boolean;
-  default: string;
-  comment: string;
-};
-
-const quoteOf = (kind: string) => (kind === "mysql" ? "`" : '"');
-
-function sqlDefault(raw: string) {
-  const def = raw.trim();
-  return /^(current_timestamp|now\(\)|null|true|false|-?\d+(\.\d+)?)$/i.test(def)
-    ? def
-    : `'${def.replace(/'/g, "''")}'`;
-}
-
-/// 按引擎拼出修改一列所需的 DDL；返回空数组表示没有可执行的变更
-function columnAlterSqls(
-  kind: string,
-  table: string,
-  col: ColumnInfo,
-  next: ColumnDraft
-): string[] {
-  const q = quoteOf(kind);
-  const id = (n: string) => `${q}${n}${q}`;
-  const t = id(table);
-  const newName = next.name.trim();
-  const type = next.data_type.trim();
-  const renamed = !!newName && newName !== col.name;
-  const target = renamed ? newName : col.name;
-  const out: string[] = [];
-
-  if (kind === "mysql") {
-    const parts = [id(target), type || col.data_type];
-    parts.push(next.nullable ? "NULL" : "NOT NULL");
-    const def = next.default.trim();
-    const origDef = (col.default ?? "").trim();
-    // 读回来的默认值已经是可用的字面量形式，没改过就原样回填，避免二次加引号
-    if (def) parts.push(`DEFAULT ${def === origDef ? def : sqlDefault(def)}`);
-    else if (origDef) parts.push("DEFAULT NULL");
-    if (col.extra) parts.push(col.extra);
-    if (next.comment.trim() || col.comment)
-      parts.push(`COMMENT '${next.comment.replace(/'/g, "''")}'`);
-    out.push(
-      `ALTER TABLE ${t} ${renamed ? "CHANGE COLUMN" : "MODIFY COLUMN"} ${id(col.name)} ${parts.join(" ")}`
-    );
-    return out;
-  }
-
-  // SQLite 改类型 / 约束需要整表重建，这里只做重命名，避免静默丢数据
-  if (kind === "sqlite") {
-    if (renamed)
-      out.push(`ALTER TABLE ${t} RENAME COLUMN ${id(col.name)} TO ${id(newName)}`);
-    return out;
-  }
-
-  if (renamed) out.push(`ALTER TABLE ${t} RENAME COLUMN ${id(col.name)} TO ${id(newName)}`);
-  if (type && type.toUpperCase() !== col.data_type.toUpperCase())
-    out.push(`ALTER TABLE ${t} ALTER COLUMN ${id(target)} TYPE ${type}`);
-  if (next.nullable !== col.nullable)
-    out.push(
-      `ALTER TABLE ${t} ALTER COLUMN ${id(target)} ${next.nullable ? "DROP NOT NULL" : "SET NOT NULL"}`
-    );
-  const def = next.default.trim();
-  if (def !== (col.default ?? "").trim())
-    out.push(
-      `ALTER TABLE ${t} ALTER COLUMN ${id(target)} ${def ? `SET DEFAULT ${sqlDefault(def)}` : "DROP DEFAULT"}`
-    );
-  if (next.comment !== (col.comment ?? ""))
-    out.push(`COMMENT ON COLUMN ${t}.${id(target)} IS '${next.comment.replace(/'/g, "''")}'`);
-  return out;
-}
-
-type IndexDraft = { name: string; columns: string; unique: boolean };
-type FkDraft = {
-  name: string;
-  column: string;
-  refTable: string;
-  refColumn: string;
-  onDelete: string;
-  onUpdate: string;
-};
-
-const ident = (kind: string, n: string) => `${quoteOf(kind)}${n}${quoteOf(kind)}`;
-
-/// PG 的非 public schema 必须限定，否则 search_path 会指到 public 上去
-function qualifiedTable(kind: string, schema: string, table: string) {
-  if ((kind === "postgres" || kind === "pgvector") && schema && schema !== "public")
-    return `${ident(kind, schema)}.${ident(kind, table)}`;
-  return ident(kind, table);
-}
-
-const slug = (s: string) => s.replace(/[^0-9a-zA-Z_]/g, "_");
-
-const REF_ACTIONS_MYSQL = ["RESTRICT", "CASCADE", "SET NULL", "NO ACTION"];
-const REF_ACTIONS_PG = ["RESTRICT", "CASCADE", "SET NULL", "SET DEFAULT", "NO ACTION"];
-const REF_ACTIONS = [
-  { field: "onDelete", label: "ON DELETE" },
-  { field: "onUpdate", label: "ON UPDATE" },
-] as const;
-
-function autoIndexName(table: string, cols: string[]) {
-  return `idx_${slug(table)}_${cols.map(slug).join("_")}`.slice(0, 60);
-}
-function autoFkName(table: string, col: string) {
-  return `fk_${slug(table)}_${slug(col)}`.slice(0, 60);
-}
-
-function createIndexSql(kind: string, schema: string, table: string, d: IndexDraft, cols: string[]) {
-  const name = d.name.trim() || autoIndexName(table, cols);
-  const list = cols.map((c) => ident(kind, c)).join(", ");
-  const t = qualifiedTable(kind, schema, table);
-  return `CREATE ${d.unique ? "UNIQUE " : ""}INDEX ${ident(kind, name)} ON ${t} (${list})`;
-}
-
-function dropIndexSql(kind: string, schema: string, table: string, name: string) {
-  if (kind === "mysql")
-    return `ALTER TABLE ${ident(kind, table)} DROP INDEX ${ident(kind, name)}`;
-  return `DROP INDEX ${qualifiedTable(kind, schema, name)}`;
-}
-
-function addFkSql(kind: string, schema: string, table: string, d: FkDraft) {
-  const name = d.name.trim() || autoFkName(table, d.column.trim());
-  const acts = `${d.onDelete ? ` ON DELETE ${d.onDelete}` : ""}${
-    d.onUpdate ? ` ON UPDATE ${d.onUpdate}` : ""
-  }`;
-  return (
-    `ALTER TABLE ${qualifiedTable(kind, schema, table)} ADD CONSTRAINT ${ident(kind, name)} ` +
-    `FOREIGN KEY (${ident(kind, d.column.trim())}) REFERENCES ` +
-    `${qualifiedTable(kind, schema, d.refTable.trim())} (${ident(kind, d.refColumn.trim())})${acts}`
-  );
-}
-
-function dropFkSql(kind: string, schema: string, table: string, name: string) {
-  const t = qualifiedTable(kind, schema, table);
-  return kind === "mysql"
-    ? `ALTER TABLE ${t} DROP FOREIGN KEY ${ident(kind, name)}`
-    : `ALTER TABLE ${t} DROP CONSTRAINT ${ident(kind, name)}`;
-}
-
 /// Mongo 没有 DDL，索引管理走 run_command
 function mongoIndexCreate(db: string, coll: string, name: string, cols: string[], unique: boolean) {
   const key = cols.map((c) => `"${c}":1`).join(",");
@@ -648,6 +528,15 @@ export function BrowserPane({
     op: "truncate" | "drop";
     table: string;
   } | null>(null);
+  const [erOpen, setErOpen] = useState(false);
+  const [viewDesigner, setViewDesigner] = useState<{
+    name?: string;
+    sql?: string;
+  } | null>(null);
+  const [pendingViewDrop, setPendingViewDrop] = useState<{
+    name: string;
+    materialized: boolean;
+  } | null>(null);
   const [enrich, setEnrich] = useState<TableEnrichment | null>(null);
   const [enrichBusy, setEnrichBusy] = useState(false);
   const [enrichApplying, setEnrichApplying] = useState(false);
@@ -724,7 +613,13 @@ export function BrowserPane({
             ? ""
             : "新建表";
   const docKind = kind === "elasticsearch" || kind === "mongodb";
-  const showSchema = kind !== "redis";
+  const activeIsView =
+    !!activeTable &&
+    ["VIEW", "MATERIALIZED VIEW"].includes(
+      tables.find((t) => t.name === activeTable)?.table_type || ""
+    );
+  // 视图的字段由定义决定，没有结构页签；改定义走视图设计器
+  const showSchema = kind !== "redis" && !activeIsView;
 
   // 响应可能晚于下一次选择到达，用它丢弃过期结果
   const dbKey = `${connection?.id || ""}::${database || ""}`;
@@ -843,6 +738,26 @@ export function BrowserPane({
     } catch (e) {
       setError(String(e));
     }
+  };
+
+  /// 视图删除：和表一样走红色二次确认，结果回显后端原话
+  const runViewDrop = async () => {
+    if (!pendingViewDrop || !connection || !database) return;
+    const { name, materialized } = pendingViewDrop;
+    setPendingViewDrop(null);
+    try {
+      const res = await api.dropView(connection.id, database, activeSchema, name, materialized);
+      setExecMsg(res.message || `已删除视图 ${name}`);
+      if (activeTable === name) setActiveTable(null);
+      await loadTables();
+    } catch (e) {
+      setError(String(e));
+    }
+  };
+
+  const refreshAfterViewSave = async (message: string) => {
+    setExecMsg(message);
+    await loadTables();
   };
 
   const colTypeOf = (c: string) =>
@@ -1693,6 +1608,16 @@ export function BrowserPane({
                 <Plus size={13} />
               </button>
             )}
+            {database && isSqlKind && (
+              <button
+                className="btn btn-ghost"
+                style={{ padding: "2px 5px" }}
+                title="新建视图"
+                onClick={() => setViewDesigner({})}
+              >
+                <Eye size={13} />
+              </button>
+            )}
           </div>
           {schemas.length > 0 && (
             <FilterSelect
@@ -1738,90 +1663,178 @@ export function BrowserPane({
               ))}
             </div>
           )}
-          {filteredTables.map((t) => {
-            const name = t.name;
-            const ts = t.tablespace;
-            return (
-            <div
-              key={name}
-              className={`tree-item text-xs ${activeTable === name ? "active" : ""}`}
-              onClick={() => setActiveTable(name)}
-                      onContextMenu={(e) => {
-                        e.preventDefault();
-                        e.stopPropagation();
-                        setCtxMenu({
-                          x: e.clientX,
-                          y: e.clientY,
-                          items: [
-                            { type: "item", label: "打开表", onClick: () => setActiveTable(name) },
-                            { type: "item", label: "刷新数据", onClick: () => { setActiveTable(name); setTimeout(() => loadPage(), 0); } },
-                            { type: "item", label: "复制表名", onClick: () => void navigator.clipboard?.writeText(name) },
-                            { type: "sep" },
-                            { type: "item", label: "导出 CSV / Excel", onClick: () => {
-                              setActiveTable(name);
-                              onTransfer?.("export", connection, database, name);
-                            }},
-                            ...(isSqlKind
-                              ? [
-                                  {
-                                    type: "item" as const,
-                                    label: "转储表 (.sql)",
-                                    onClick: () => {
-                                      setActiveTable(name);
-                                      onTransfer?.("dump-table", connection, database, name);
-                                    },
-                                  },
-                                ]
-                              : []),
-                            ...(TABLE_OP_KINDS.includes(connection.kind)
-                              ? ([
-                                  {
-                                    type: "item" as const,
-                                    label: "导入 CSV / Excel…",
-                                    onClick: () => {
-                                      setActiveTable(name);
-                                      onTransfer?.("import", connection, database, name);
-                                    },
-                                  },
-                                  { type: "sep" as const },
-                                  {
-                                    type: "item" as const,
-                                    label: `清空${tableUnit(connection.kind)}数据…`,
-                                    danger: true,
-                                    onClick: () =>
-                                      setPendingTableOp({ op: "truncate", table: name }),
-                                  },
-                                  {
-                                    type: "item" as const,
-                                    label: `删除${tableUnit(connection.kind)}…`,
-                                    danger: true,
-                                    onClick: () =>
-                                      setPendingTableOp({ op: "drop", table: name }),
-                                  },
-                                ] as ContextMenuItem[])
-                              : []),
-                            { type: "item", label: "同步到其他库…", onClick: () => {
-                              setActiveTable(name);
-                              onTransfer?.("sync", connection, database, name);
-                            }},
-                          ] as ContextMenuItem[],
-                        });
-                      }}
-            >
-              <Table2 size={12} className="flex-none" style={{ color: activeTable === name ? "inherit" : "var(--text-subtle)" }} />
-              <span className="truncate flex-1">{name}</span>
-              {ts && (
-                <span
-                  className="tag flex-none"
-                  style={{ fontSize: 9, padding: "0 4px" }}
-                  title={`表空间: ${ts}`}
+          {(() => {
+            const isViewOf = (t: TableInfo) =>
+              t.table_type === "VIEW" || t.table_type === "MATERIALIZED VIEW";
+            const bases = filteredTables.filter((t) => !isViewOf(t));
+            const views = filteredTables.filter(isViewOf);
+            // 只有 SQL 引擎才把视图单独分组；ES / Mongo 的这些类型不是「视图」
+            const grouped = isSqlKind && views.length > 0;
+
+            const renderRow = (t: TableInfo) => {
+              const name = t.name;
+              const ts = t.tablespace;
+              const isView = isViewOf(t);
+              const materialized = t.table_type === "MATERIALIZED VIEW";
+              return (
+                <div
+                  key={name}
+                  className={`tree-item text-xs ${activeTable === name ? "active" : ""}`}
+                  onClick={() => setActiveTable(name)}
+                  onContextMenu={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    const base: ContextMenuItem[] = [
+                      {
+                        type: "item",
+                        label: isView ? "打开视图" : "打开表",
+                        onClick: () => setActiveTable(name),
+                      },
+                      {
+                        type: "item",
+                        label: "复制名称",
+                        onClick: () => void navigator.clipboard?.writeText(name),
+                      },
+                      {
+                        type: "item",
+                        label: "导出 CSV / Excel",
+                        onClick: () => {
+                          setActiveTable(name);
+                          onTransfer?.("export", connection, database, name);
+                        },
+                      },
+                    ];
+                    const tableOnly: ContextMenuItem[] = [
+                      {
+                        type: "item",
+                        label: "刷新数据",
+                        onClick: () => {
+                          setActiveTable(name);
+                          setTimeout(() => loadPage(), 0);
+                        },
+                      },
+                      ...(isSqlKind
+                        ? [
+                            {
+                              type: "item" as const,
+                              label: "转储表 (.sql)",
+                              onClick: () => {
+                                setActiveTable(name);
+                                onTransfer?.("dump-table", connection, database, name);
+                              },
+                            },
+                          ]
+                        : []),
+                      ...(TABLE_OP_KINDS.includes(connection.kind)
+                        ? ([
+                            {
+                              type: "item" as const,
+                              label: "导入 CSV / Excel…",
+                              onClick: () => {
+                                setActiveTable(name);
+                                onTransfer?.("import", connection, database, name);
+                              },
+                            },
+                            { type: "sep" as const },
+                            {
+                              type: "item" as const,
+                              label: `清空${tableUnit(connection.kind)}数据…`,
+                              danger: true,
+                              onClick: () => setPendingTableOp({ op: "truncate", table: name }),
+                            },
+                            {
+                              type: "item" as const,
+                              label: `删除${tableUnit(connection.kind)}…`,
+                              danger: true,
+                              onClick: () => setPendingTableOp({ op: "drop", table: name }),
+                            },
+                          ] as ContextMenuItem[])
+                        : []),
+                      {
+                        type: "item",
+                        label: "同步到其他库…",
+                        onClick: () => {
+                          setActiveTable(name);
+                          onTransfer?.("sync", connection, database, name);
+                        },
+                      },
+                    ];
+                    const viewOnly: ContextMenuItem[] = [
+                      ...(materialized
+                        ? []
+                        : ([
+                            {
+                              type: "item" as const,
+                              label: "编辑视图定义…",
+                              onClick: () => setViewDesigner({ name }),
+                            },
+                          ] as ContextMenuItem[])),
+                      { type: "sep" as const },
+                      {
+                        type: "item" as const,
+                        label: `删除视图…`,
+                        danger: true,
+                        onClick: () =>
+                          setPendingViewDrop({ name, materialized }),
+                      },
+                    ];
+                    setCtxMenu({
+                      x: e.clientX,
+                      y: e.clientY,
+                      items: isView
+                        ? [...base.slice(0, 2), ...viewOnly, base[2]]
+                        : [...base.slice(0, 2), ...tableOnly, base[2]],
+                    });
+                  }}
                 >
-                  {ts}
-                </span>
-              )}
-            </div>
+                  {isView ? (
+                    <Eye
+                      size={12}
+                      className="flex-none"
+                      style={{ color: activeTable === name ? "inherit" : "var(--text-subtle)" }}
+                    />
+                  ) : (
+                    <Table2
+                      size={12}
+                      className="flex-none"
+                      style={{ color: activeTable === name ? "inherit" : "var(--text-subtle)" }}
+                    />
+                  )}
+                  <span className="truncate flex-1">{name}</span>
+                  {materialized && (
+                    <span className="tag flex-none" style={{ fontSize: 9, padding: "0 4px" }}>
+                      物化
+                    </span>
+                  )}
+                  {ts && (
+                    <span
+                      className="tag flex-none"
+                      style={{ fontSize: 9, padding: "0 4px" }}
+                      title={`表空间: ${ts}`}
+                    >
+                      {ts}
+                    </span>
+                  )}
+                </div>
+              );
+            };
+
+            return (
+              <>
+                {grouped && bases.length > 0 && (
+                  <div className="tree-group-label">表 · {bases.length}</div>
+                )}
+                {bases.map(renderRow)}
+                {grouped && (
+                  <>
+                    <div className="tree-group-label">视图 · {views.length}</div>
+                    {views.map(renderRow)}
+                  </>
+                )}
+              </>
             );
-          })}
+          })()}
+
           {filteredTables.length === 0 && !tablesLoading && (
             <div className="empty-state" style={{ padding: "28px 12px" }}>
               <div className="empty-icon" style={{ width: 44, height: 44, borderRadius: 14 }}>
@@ -1872,24 +1885,35 @@ export function BrowserPane({
             </span>
           )}
           <div className="flex-1 min-w-0" />
+          {isSqlKind && database && (
+            <button
+              className="btn"
+              onClick={() => setErOpen(true)}
+              title="可视化表设计：拖表布局、在画布上改字段与外键"
+            >
+              <Network size={13} /> ER 图
+            </button>
+          )}
           <div
             className="toolbar-actions animate-slide-in-left"
             key={`acts-${tab}-${database}-${activeTable || ""}`}
           >
             {tab === "data" && activeTable && (
               <>
-                <button
-                  className="btn"
-                  onClick={() => {
-                    if (columns.length === 0) loadSchema();
-                    const init: Record<string, string> = {};
-                    columns.forEach((c) => (init[c.name] = ""));
-                    setInsertData(init);
-                    setInsertOpen(true);
-                  }}
-                >
-                  <Plus size={14} /> <span className="btn-label">插入</span>
-                </button>
+                {!activeIsView && (
+                  <button
+                    className="btn"
+                    onClick={() => {
+                      if (columns.length === 0) loadSchema();
+                      const init: Record<string, string> = {};
+                      columns.forEach((c) => (init[c.name] = ""));
+                      setInsertData(init);
+                      setInsertOpen(true);
+                    }}
+                  >
+                    <Plus size={14} /> <span className="btn-label">插入</span>
+                  </button>
+                )}
                 <button className="btn" onClick={loadPage} disabled={loading}>
                   <RefreshCw size={14} className={loading ? "animate-spin" : ""} />{" "}
                   <span className="btn-label">刷新</span>
@@ -1946,21 +1970,25 @@ export function BrowserPane({
                     <span className="btn-label">添加文档</span>
                   </button>
                 )}
-                {isSqlKind && (
+                {isSqlKind && !activeIsView && (
                   <button className="btn" onClick={() => setTransferMode("dump-table")}>
                     <span className="btn-label">转储表</span>
                   </button>
                 )}
-                <button className="btn" onClick={() => setTransferMode("sync")}>
-                  <span className="btn-label">同步</span>
-                </button>
-                <button
-                  className="btn"
-                  title="导入 CSV / Excel"
-                  onClick={() => onTransfer?.("import", connection, database, activeTable)}
-                >
-                  <span className="btn-label">导入</span>
-                </button>
+                {!activeIsView && (
+                  <>
+                    <button className="btn" onClick={() => setTransferMode("sync")}>
+                      <span className="btn-label">同步</span>
+                    </button>
+                    <button
+                      className="btn"
+                      title="导入 CSV / Excel"
+                      onClick={() => onTransfer?.("import", connection, database, activeTable)}
+                    >
+                      <span className="btn-label">导入</span>
+                    </button>
+                  </>
+                )}
               </>
             )}
             {tab === "data" && !activeTable && database && (
@@ -3258,6 +3286,16 @@ export function BrowserPane({
                   <span className="text-[11px]" style={{ color: "var(--text-subtle)" }}>
                     Ctrl + Enter 快捷执行
                   </span>
+                  {isSqlKind && (
+                    <button
+                      className="btn"
+                      onClick={() => setViewDesigner({ sql })}
+                      disabled={!sql.trim()}
+                      title="把输入框里的查询存成视图"
+                    >
+                      <Eye size={13} /> 存为视图
+                    </button>
+                  )}
                   {execMsg && (
                     <span className="tag tag-accent animate-fade-in">{execMsg}</span>
                   )}
@@ -3565,6 +3603,44 @@ export function BrowserPane({
           confirmText={pendingTableOp.op === "drop" ? "删除" : "清空数据"}
           onCancel={() => setPendingTableOp(null)}
           onConfirm={() => void runTableOp()}
+        />
+      )}
+
+      {pendingViewDrop && (
+        <ConfirmDialog
+          title={`删除视图 ${pendingViewDrop.name}`}
+          message={`「${database}」里的${
+            pendingViewDrop.materialized ? "物化视图" : "视图"
+          } ${pendingViewDrop.name} 会被 DROP，定义一起消失；底层表的数据不受影响。确认删除？`}
+          danger
+          confirmText="删除视图"
+          onCancel={() => setPendingViewDrop(null)}
+          onConfirm={() => void runViewDrop()}
+        />
+      )}
+
+      {erOpen && connection && database && (
+        <ErDiagram
+          connection={connection}
+          database={database}
+          schema={activeSchema}
+          onClose={() => setErOpen(false)}
+          onChanged={() => {
+            void loadTables();
+            void loadSchema();
+          }}
+        />
+      )}
+
+      {viewDesigner && (
+        <ViewDesigner
+          connection={connection}
+          database={database}
+          schema={activeSchema}
+          view={viewDesigner.name}
+          initialSql={viewDesigner.sql}
+          onClose={() => setViewDesigner(null)}
+          onSaved={(m) => void refreshAfterViewSave(m)}
         />
       )}
 

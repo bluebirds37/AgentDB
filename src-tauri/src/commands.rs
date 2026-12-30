@@ -1562,9 +1562,150 @@ pub async fn drop_table(
     Ok(res)
 }
 
+/// 视图设计器要回填的 SELECT 主体
 #[tauri::command]
-pub async fn import_tabular_file(
+pub async fn get_view_definition(
     state: State<'_, AppState>,
+    cache: State<'_, SharedCache>,
+    connection_id: String,
+    database: String,
+    schema: Option<String>,
+    view: String,
+) -> Result<String, String> {
+    let s = get_session(&cache, &state, &connection_id).await?;
+    s.view_definition(&database, schema.as_deref(), &view)
+        .await
+        .map_err(|e| log_err("get_view_definition", &connection_id, &e))
+}
+
+/// 按引擎拼「创建 / 覆盖」视图的语句；SQLite 没有 OR REPLACE，退化成 DROP + CREATE
+fn view_ddl(
+    kind: DbKind,
+    schema: Option<&str>,
+    database: &str,
+    name: &str,
+    body: &str,
+    replace: bool,
+) -> Result<String, String> {
+    let body = body.trim().trim_end_matches(';').trim();
+    if body.is_empty() {
+        return Err("视图内容不能为空".into());
+    }
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("视图名不能为空".into());
+    }
+    let sql = match kind {
+        DbKind::Mysql => format!(
+            "CREATE {}VIEW `{}`.`{}` AS {body}",
+            if replace { "OR REPLACE " } else { "" },
+            database.replace('`', "``"),
+            name.replace('`', "``")
+        ),
+        DbKind::Postgres | DbKind::Pgvector => {
+            let sch = schema.filter(|s| !s.is_empty()).unwrap_or("public");
+            format!(
+                "CREATE {}VIEW {}.{} AS {body}",
+                if replace { "OR REPLACE " } else { "" },
+                db::sql_identifier_pg(sch),
+                db::sql_identifier_pg(name)
+            )
+        }
+        DbKind::Sqlite => {
+            // SQLite 用双引号引用标识符，和 PG 的写法一致
+            let q = db::sql_identifier_pg(name);
+            if replace {
+                format!("DROP VIEW IF EXISTS {q};\nCREATE VIEW {q} AS {body};")
+            } else {
+                format!("CREATE VIEW {q} AS {body};")
+            }
+        }
+        _ => return Err("该引擎不支持视图".into()),
+    };
+    Ok(sql)
+}
+
+#[tauri::command]
+pub async fn save_view(
+    state: State<'_, AppState>,
+    cache: State<'_, SharedCache>,
+    connection_id: String,
+    database: String,
+    schema: Option<String>,
+    name: String,
+    body: String,
+    replace: bool,
+) -> Result<ExecResult, String> {
+    let kind = kind_of(&state, &connection_id)?;
+    let sql = view_ddl(kind, schema.as_deref(), &database, &name, &body, replace)?;
+    let s = get_session(&cache, &state, &connection_id).await?;
+    let res = s
+        .execute(&database, &sql)
+        .await
+        .map_err(|e| log_err("save_view", &connection_id, &e))?;
+    log_ok(
+        "save_view",
+        &connection_id,
+        &format!("db={database} view={name} replace={replace}"),
+    );
+    Ok(ExecResult {
+        affected_rows: res.affected_rows,
+        last_insert_id: None,
+        message: Some(format!(
+            "已{}视图 {name}",
+            if replace { "保存" } else { "创建" }
+        )),
+    })
+}
+
+#[tauri::command]
+pub async fn drop_view(
+    state: State<'_, AppState>,
+    cache: State<'_, SharedCache>,
+    connection_id: String,
+    database: String,
+    schema: Option<String>,
+    view: String,
+    materialized: Option<bool>,
+) -> Result<ExecResult, String> {
+    let s = get_session(&cache, &state, &connection_id).await?;
+    let res = s
+        .drop_view(
+            &database,
+            schema.as_deref(),
+            &view,
+            materialized.unwrap_or(false),
+        )
+        .await
+        .map_err(|e| log_err("drop_view", &connection_id, &e))?;
+    log_ok("drop_view", &connection_id, &format!("db={database} view={view}"));
+    Ok(res)
+}
+
+/// ER 画布的布局只存本机（~/.agentdb/diagrams/），不往目标库里加表
+#[tauri::command]
+pub fn load_diagram(
+    state: State<'_, AppState>,
+    connection_id: String,
+    database: String,
+    schema: Option<String>,
+) -> Result<String, String> {
+    Ok(state.read_diagram(&connection_id, &database, schema.as_deref()))
+}
+
+#[tauri::command]
+pub fn save_diagram(
+    state: State<'_, AppState>,
+    connection_id: String,
+    database: String,
+    schema: Option<String>,
+    layout: String,
+) -> Result<(), String> {
+    state.write_diagram(&connection_id, &database, schema.as_deref(), &layout)
+}
+
+#[tauri::command]
+pub async fn import_tabular_file(    state: State<'_, AppState>,
     cache: State<'_, SharedCache>,
     connection_id: String,
     database: String,
@@ -1799,4 +1940,52 @@ pub async fn migrate_database(
         ),
     );
     Ok(report)
+}
+
+#[cfg(test)]
+mod view_tests {
+    use super::view_ddl;
+    use crate::models::DbKind;
+
+    #[test]
+    fn pg_uses_or_replace_and_quotes_schema() {
+        let sql = view_ddl(
+            DbKind::Postgres,
+            Some("report"),
+            "shop",
+            "v_sales",
+            "SELECT 1;",
+            true,
+        )
+        .unwrap();
+        assert!(sql.starts_with("CREATE OR REPLACE VIEW \"report\".\"v_sales\" AS SELECT 1"));
+        assert!(!sql.ends_with(';'), "尾部多余分号要清掉：{sql}");
+    }
+
+    #[test]
+    fn mysql_qualifies_with_database() {
+        let sql = view_ddl(DbKind::Mysql, None, "order_center", "v_a", "SELECT 1", false).unwrap();
+        assert_eq!(
+            sql,
+            "CREATE VIEW `order_center`.`v_a` AS SELECT 1"
+        );
+    }
+
+    #[test]
+    fn sqlite_replace_degrades_to_drop_then_create() {
+        let sql = view_ddl(DbKind::Sqlite, None, "", "v_a", "SELECT 1", true).unwrap();
+        assert!(sql.contains("DROP VIEW IF EXISTS \"v_a\""));
+        assert!(sql.contains("CREATE VIEW \"v_a\" AS SELECT 1"));
+    }
+
+    #[test]
+    fn empty_body_is_rejected() {
+        assert!(view_ddl(DbKind::Postgres, None, "x", "v", "  ;  ", true).is_err());
+        assert!(view_ddl(DbKind::Postgres, None, "x", "  ", "SELECT 1", true).is_err());
+    }
+
+    #[test]
+    fn non_sql_engine_is_rejected() {
+        assert!(view_ddl(DbKind::Redis, None, "0", "v", "SELECT 1", true).is_err());
+    }
 }

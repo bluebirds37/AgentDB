@@ -472,6 +472,51 @@ impl DbSession for MySqlSession {
         })
     }
 
+    async fn view_definition(
+        &self,
+        database: &str,
+        _schema: Option<&str>,
+        view: &str,
+    ) -> Result<String, String> {
+        let pool = self.pool("").await?;
+        let row = sqlx::query(
+            "SELECT VIEW_DEFINITION FROM information_schema.VIEWS \
+             WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?",
+        )
+        .bind(database)
+        .bind(view)
+        .fetch_optional(&pool)
+        .await
+        .map_err(|e| e.to_string())?;
+        row.map(|r| text_at(&r, 0))
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| format!("视图 {view} 不存在"))
+    }
+
+    async fn drop_view(
+        &self,
+        database: &str,
+        _schema: Option<&str>,
+        view: &str,
+        _materialized: bool,
+    ) -> Result<ExecResult, String> {
+        let pool = self.pool(database).await?;
+        let target = format!(
+            "`{}`.`{}`",
+            database.replace('`', "``"),
+            view.replace('`', "``")
+        );
+        sqlx::raw_sql(&format!("DROP VIEW IF EXISTS {target}"))
+            .execute(&pool)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(ExecResult {
+            affected_rows: 0,
+            last_insert_id: None,
+            message: Some(format!("已删除视图 {view}")),
+        })
+    }
+
     async fn insert_row(
         &self,
         database: &str,

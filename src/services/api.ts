@@ -552,6 +552,66 @@ export const api = {
     invoke<ExecResult>("truncate_table", { connectionId, database, table }),
   dropTable: (connectionId: string, database: string, table: string) =>
     invoke<ExecResult>("drop_table", { connectionId, database, table }),
+  getViewDefinition: (
+    connectionId: string,
+    database: string,
+    schema: string | null | undefined,
+    view: string
+  ) =>
+    invoke<string>("get_view_definition", {
+      connectionId,
+      database,
+      schema: schema ?? null,
+      view,
+    }),
+  saveView: (args: {
+    connectionId: string;
+    database: string;
+    schema?: string | null;
+    name: string;
+    body: string;
+    replace: boolean;
+  }) =>
+    invoke<ExecResult>("save_view", {
+      ...args,
+      schema: args.schema ?? null,
+    }),
+  dropView: (
+    connectionId: string,
+    database: string,
+    schema: string | null | undefined,
+    view: string,
+    materialized?: boolean
+  ) =>
+    invoke<ExecResult>("drop_view", {
+      connectionId,
+      database,
+      schema: schema ?? null,
+      view,
+      materialized: !!materialized,
+    }),
+  loadDiagram: (
+    connectionId: string,
+    database: string,
+    schema?: string | null
+  ) =>
+    invoke<string>("load_diagram", {
+      connectionId,
+      database,
+      schema: schema ?? null,
+    }),
+  saveDiagram: (
+    connectionId: string,
+    database: string,
+    schema: string | null | undefined,
+    layout: string
+  ) =>
+    invoke<void>("save_diagram", {
+      connectionId,
+      database,
+      schema: schema ?? null,
+      layout,
+    }),
   runSqlScript: (args: {
     connectionId: string;
     database: string;

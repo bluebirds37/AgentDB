@@ -80,6 +80,27 @@ pub trait DbSession: Send + Sync {
         let _ = (database, table);
         Err("该引擎不支持删除表".into())
     }
+    /// 视图的 SELECT 主体（不含 `CREATE VIEW ... AS`），供视图设计器回填。默认不支持。
+    async fn view_definition(
+        &self,
+        database: &str,
+        schema: Option<&str>,
+        view: &str,
+    ) -> Result<String, String> {
+        let _ = (database, schema, view);
+        Err("该引擎不支持视图定义".into())
+    }
+    /// 删除视图（不含数据）。默认不支持。
+    async fn drop_view(
+        &self,
+        database: &str,
+        schema: Option<&str>,
+        view: &str,
+        materialized: bool,
+    ) -> Result<ExecResult, String> {
+        let _ = (database, schema, view, materialized);
+        Err("该引擎不支持删除视图".into())
+    }
     async fn insert_row(
         &self,
         database: &str,

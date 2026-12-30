@@ -256,6 +256,47 @@ impl DbSession for SqliteSession {
         })
     }
 
+    async fn view_definition(
+        &self,
+        _database: &str,
+        _schema: Option<&str>,
+        view: &str,
+    ) -> Result<String, String> {
+        let row = sqlx::query("SELECT sql FROM sqlite_master WHERE type = 'view' AND name = ?")
+            .bind(view)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| e.to_string())?;
+        let sql: String = row
+            .and_then(|r| r.try_get(0).ok())
+            .ok_or_else(|| format!("视图 {view} 不存在"))?;
+        // sqlite_master 存的是整条 CREATE VIEW，设计器只要 AS 后面的 SELECT 主体
+        let lower = sql.to_lowercase();
+        match lower.find(" as ") {
+            Some(i) => Ok(sql[i + 4..].trim().to_string()),
+            None => Ok(sql),
+        }
+    }
+
+    async fn drop_view(
+        &self,
+        _database: &str,
+        _schema: Option<&str>,
+        view: &str,
+        _materialized: bool,
+    ) -> Result<ExecResult, String> {
+        let q = format!("\"{}\"", view.replace('"', "\"\""));
+        sqlx::raw_sql(&format!("DROP VIEW IF EXISTS {q}"))
+            .execute(&self.pool)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(ExecResult {
+            affected_rows: 0,
+            last_insert_id: None,
+            message: Some(format!("已删除视图 {view}")),
+        })
+    }
+
     async fn insert_row(
         &self,
         database: &str,

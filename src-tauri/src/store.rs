@@ -178,6 +178,58 @@ impl AppState {
         let _ = std::fs::write(a, serde_json::to_string_pretty(&data).unwrap_or_default());
     }
 
+    /// ER 画布布局目录：只放本机的节点坐标，不动目标库
+    fn diagrams_dir(&self) -> PathBuf {
+        let d = self.data_dir.join("diagrams");
+        let _ = std::fs::create_dir_all(&d);
+        d
+    }
+
+    fn diagram_file(&self, connection_id: &str, database: &str, schema: Option<&str>) -> PathBuf {
+        let raw = format!(
+            "{}_{}_{}",
+            connection_id,
+            database,
+            schema.filter(|s| !s.is_empty()).unwrap_or("_")
+        );
+        let safe: String = raw
+            .chars()
+            .map(|c| {
+                if c.is_alphanumeric() || c == '_' || c == '-' || c == '.' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        self.diagrams_dir().join(format!("{safe}.json"))
+    }
+
+    /// 没有存过布局就返回空串，由前端按外键自动排布
+    pub fn read_diagram(
+        &self,
+        connection_id: &str,
+        database: &str,
+        schema: Option<&str>,
+    ) -> String {
+        std::fs::read_to_string(self.diagram_file(connection_id, database, schema))
+            .unwrap_or_default()
+    }
+
+    pub fn write_diagram(
+        &self,
+        connection_id: &str,
+        database: &str,
+        schema: Option<&str>,
+        layout: &str,
+    ) -> Result<(), String> {
+        // 只接受合法 JSON，避免把半截写入写进文件
+        serde_json::from_str::<serde_json::Value>(layout)
+            .map_err(|e| format!("布局不是合法 JSON: {e}"))?;
+        let path = self.diagram_file(connection_id, database, schema);
+        std::fs::write(&path, layout).map_err(|e| format!("写入布局失败: {e}"))
+    }
+
     /// 智能体图片目录：会话 JSON 里只存文件名，base64 不进库
     pub fn ai_images_dir(&self) -> PathBuf {
         let d = self.data_dir.join("ai_images");

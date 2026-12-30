@@ -563,10 +563,60 @@ impl DbSession for PostgresSession {
         })
     }
 
-    async fn insert_row(
+    async fn view_definition(
         &self,
         database: &str,
-        table: &str,
+        schema: Option<&str>,
+        view: &str,
+    ) -> Result<String, String> {
+        let pool = self.open_pool(database).await?;
+        let sch = schema.filter(|s| !s.is_empty()).unwrap_or("public");
+        let row = sqlx::query(
+            "SELECT pg_get_viewdef(format('%I.%I', $1, $2)::regclass, true)",
+        )
+        .bind(sch)
+        .bind(view)
+        .fetch_optional(&pool)
+        .await
+        .map_err(|e| e.to_string())?;
+        row.map(|r| r.try_get::<String, _>(0).unwrap_or_default())
+            .ok_or_else(|| format!("视图 {view} 不存在"))
+    }
+
+    async fn drop_view(
+        &self,
+        database: &str,
+        schema: Option<&str>,
+        view: &str,
+        materialized: bool,
+    ) -> Result<ExecResult, String> {
+        let pool = self.open_pool(database).await?;
+        let sch = schema.filter(|s| !s.is_empty()).unwrap_or("public");
+        let kind = if materialized {
+            "MATERIALIZED VIEW"
+        } else {
+            "VIEW"
+        };
+        let label = if materialized { "物化视图" } else { "视图" };
+        let target = format!(
+            "{}.{}",
+            sql_identifier_pg(sch),
+            sql_identifier_pg(view)
+        );
+        sqlx::raw_sql(&format!("DROP {kind} IF EXISTS {target}"))
+            .execute(&pool)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(ExecResult {
+            affected_rows: 0,
+            last_insert_id: None,
+            message: Some(format!("已删除{label} {view}")),
+        })
+    }
+
+    async fn insert_row(
+        &self,
+        database: &str,        table: &str,
         data: serde_json::Map<String, serde_json::Value>,
     ) -> Result<ExecResult, String> {
         if data.is_empty() {
